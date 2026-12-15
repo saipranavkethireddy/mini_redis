@@ -14,7 +14,7 @@ from src.persistence.aof import AppendOnlyFile
 
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.WARNING,   # INFO logs every command, which dominates throughput
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[logging.StreamHandler()]
 )
@@ -51,7 +51,7 @@ class RedisServer:
 
         try:
             while True:
-                data = await reader.read(1024)
+                data = await reader.read(65536)
 
                 if not data:
                     logging.info(f"Client {peer} disconnected")
@@ -60,7 +60,12 @@ class RedisServer:
                 # Give incoming bytes to our RESP parser
                 parser.feed(data)
 
-                # A single TCP read can contain multiple commands
+                # A single TCP read can contain multiple commands.
+                # Replies are collected and sent together after the batch,
+                # once any writes in it are safely on disk.
+                replies = []
+                wrote = False
+
                 while True:
                     try:
                         command, success = parser.parse()
@@ -69,13 +74,9 @@ class RedisServer:
                             f"Protocol error from {peer}: {e}"
                         )
                         parser._buffer.clear()
-
-                        response = RESPEncoder.encode(
+                        replies.append(RESPEncoder.encode(
                             Exception(f"Protocol error: {e}")
-                        )
-
-                        writer.write(response)
-                        await writer.drain()
+                        ))
                         break
 
                     # Message is incomplete.
@@ -86,28 +87,25 @@ class RedisServer:
                     if command is None:
                         continue
 
-                    logging.info(f"Command: {command}")
+                    logging.debug(f"Command: {command}")
 
                     # Execute command
                     result = self.dispatcher.dispatch(command)
 
-                    # Persist successful mutating commands
-                    cmd_name = str(command[0]).upper()
-                    if not isinstance(result, Exception) and cmd_name in {
-                        "SET", "DEL", "INCR", "HSET", "HDEL", "EXPIRE", "PERSIST"
-                    }:
-                        if cmd_name == "EXPIRE":
-                            self.aof.write(["EXPIREAT", command[1], str(self.store._expires[command[1]])])
-                        elif cmd_name == "SET" and len(command) == 5:
-                            self.aof.write(["SET", command[1], command[2]])
-                            self.aof.write(["EXPIREAT", command[1], str(self.store._expires[command[1]])])
-                        else:
-                            self.aof.write(command)
+                    # Persist successful writes
+                    if self._log_write(command, result):
+                        wrote = True
 
-                    # Send response
-                    response = RESPEncoder.encode(result)
+                    replies.append(RESPEncoder.encode(result))
 
-                    writer.write(response)
+                # Group commit: one disk sync for every write in this batch
+                # (and for other clients writing in the same loop tick).
+                # Replies go out only after the data is durable.
+                if wrote:
+                    await self.aof.commit()
+
+                if replies:
+                    writer.write(b"".join(replies))
                     await writer.drain()
 
         except asyncio.CancelledError:
@@ -121,6 +119,37 @@ class RedisServer:
         finally:
             writer.close()
             await writer.wait_closed()
+
+    WRITE_COMMANDS = {
+        "SET", "DEL", "INCR", "HSET", "HDEL", "EXPIRE", "EXPIREAT", "PERSIST"
+    }
+
+    def _log_write(self, command, result) -> bool:
+        """Append a successful write to the AOF. Returns True if anything was logged.
+
+        Relative expiries (EXPIRE, SET ... EX) are logged as absolute EXPIREAT
+        timestamps, so replaying the log after a restart does not reset TTLs.
+        """
+        if isinstance(result, Exception):
+            return False
+
+        cmd_name = str(command[0]).upper()
+        if cmd_name not in self.WRITE_COMMANDS:
+            return False
+
+        key = command[1] if len(command) > 1 else None
+        expires_at = self.store._expires.get(key)
+
+        if cmd_name == "EXPIRE":
+            if result != 1 or expires_at is None:
+                return False          # key did not exist: nothing changed
+            self.aof.append(["EXPIREAT", key, str(expires_at)])
+        elif cmd_name == "SET" and len(command) == 5 and expires_at is not None:
+            self.aof.append(["SET", key, command[2]])
+            self.aof.append(["EXPIREAT", key, str(expires_at)])
+        else:
+            self.aof.append(command)
+        return True
 
     async def start(self):
         """
