@@ -11,7 +11,7 @@ Built to understand how Redis works under the hood: wire protocols, event-loop n
 - **Data types.** Strings and hashes, with Redis-style `WRONGTYPE` errors.
 - **Redis-style errors.** Error replies keep their code, as in Redis: `ERR wrong number of arguments for 'get' command`, `WRONGTYPE Operation against a key holding the wrong kind of value`.
 - **TTL expiration.** Keys expire passively: an expired key is removed when it is next accessed.
-- **AOF persistence.** Every write is appended to disk in RESP format and fsynced. On startup the log is replayed to rebuild state. Relative expiries (`EXPIRE`, `SET ... EX`) are logged as absolute `EXPIREAT` timestamps, so TTLs stay correct across restarts.
+- **Durable AOF persistence with group commit.** Every write is appended to disk in RESP format, and no reply is sent until it is on disk. Writes that arrive together share one disk sync, so durability stays affordable under load. On startup the log is replayed to rebuild state. Relative expiries (`EXPIRE`, `SET ... EX`) are logged as absolute `EXPIREAT` timestamps, so TTLs stay correct across restarts.
 
 ## Supported commands
 
@@ -117,11 +117,49 @@ Testing through the dispatcher and a real socket surfaced 8 bugs that store-leve
 
 One lesson from checking replies against real `redis-cli` output: an encoder test had been written against the server's existing output, so it locked in a bug (error replies came out as `ERR ERR ...`). The test now asserts Redis's actual format.
 
+## Benchmarks
+
+Measured with `redis-benchmark` on an Apple M4 MacBook Air (20,000 requests, 50 clients), against real
+Redis 8 run with the same durability setting (`appendfsync always`). Requests per second; higher is better.
+
+| Version                                     |       SET |         GET | SET, pipelined ×16 | GET, pipelined ×16 |
+| ------------------------------------------- | --------: | ----------: | -----------------: | -----------------: |
+| 1. Original (`os.fsync`)                    |    26,774 |      66,007 |             29,851 |             90,090 |
+| 2. Truly durable sync, one per write        |       248 |      64,725 |                  – |                  – |
+| 3. Group commit + batched replies (current) | **3,509** | **116,279** |         **50,378** |        **350,877** |
+| Real Redis, `appendfsync always`            |     6,339 |     194,175 |            101,010 |          1,818,182 |
+
+What the numbers showed:
+
+1. **The first result was too good to be true.** Version 1 beat real Redis on SET by 4×. On macOS,
+   `os.fsync()` only hands data to the drive's own cache, so a power cut can still lose it. Redis uses
+   `fcntl(F_FULLFSYNC)` on macOS, which waits for the data to reach storage.
+2. **Fair durability exposed the real cost.** With `F_FULLFSYNC`, each write paid for its own ~4 ms
+   sync, and SET fell to 248/s while GET was unchanged.
+3. **Group commit closed most of the gap.** Writes from every client in the same event-loop tick are
+   appended first and synced together once, and replies go out only after that sync. Durable SET
+   throughput rose 14× (248 → 3,509/s), about 55% of real Redis. Sending each read's replies in one
+   write and removing per-command logging raised GET throughput 1.8× (3.9× when pipelined).
+
+The trade-off is latency: a durable SET waits for its group's sync (p50 ≈ 14 ms), as in Redis with
+`appendfsync always`. Redis's default, syncing once per second, trades up to a second of writes on a
+crash for much higher throughput.
+
+To reproduce (start Mini Redis on 6379, and Redis with
+`redis-server --port 6380 --appendonly yes --appendfsync always --save ""`):
+
+```bash
+redis-benchmark -p 6379 -t set,get -n 20000 -c 50 -q
+redis-benchmark -p 6379 -t set,get -n 20000 -c 50 -P 16 -q
+```
+
+Results vary between runs and machines; treat them as relative comparisons.
+
 ## Design notes
 
 - **Why asyncio instead of threads.** Commands are cheap, in-memory operations, so one event loop avoids locks entirely and mirrors Redis's single-threaded model.
 - **Passive expiration.** Expired keys are deleted lazily on access. Real Redis also runs active sampling to reclaim memory from keys that are never read again.
-- **AOF durability.** Every write is fsynced, which gives the strongest durability but the lowest write throughput. Redis's default instead fsyncs once per second.
+- **AOF durability and group commit.** Every write is synced to disk before it is acknowledged, the strongest durability setting. To avoid one ~4 ms sync per command, the server appends writes with `append()` and awaits a shared `commit()`: the first writer in an event-loop tick schedules a single sync with `loop.call_soon`, and every client that wrote in that tick waits on the same future. On macOS the sync uses `F_FULLFSYNC`, because `os.fsync()` stops at the drive's cache. Redis's default instead syncs once per second.
 - **Absolute TTLs in the AOF.** A relative `EXPIRE k 10` replayed after a restart would wrongly reset the countdown, so expiries are logged as absolute timestamps, as real Redis does.
 
 ## Differences from real Redis
@@ -138,4 +176,6 @@ One lesson from checking replies against real `redis-cli` output: an encoder tes
 - [ ] Binary-safe values (values are currently decoded as UTF-8)
 - [ ] Simple-string status replies (`+OK`, `+PONG`)
 - [ ] `MULTI`/`EXEC` transactions and pub/sub
-- [ ] Benchmarks against real Redis using `redis-benchmark`
+- [x] Benchmarks against real Redis using `redis-benchmark` (see [Benchmarks](#benchmarks))
+- [ ] Configurable sync policy (`always` / `everysec` / `no`), as in Redis
+- [ ] Faster parsing: the parser copies its buffer when an array is incomplete, which costs time on large pipelines
