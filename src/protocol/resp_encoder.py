@@ -15,7 +15,10 @@ class RESPEncoder:
         if isinstance(data, bytes):
             return f"${len(data)}\r\n".encode() + data + b"\r\n"
         if isinstance(data, Exception):
-            return f"-ERR {str(data)}\r\n".encode()
+            msg = str(data)
+            if not msg.split(" ", 1)[0].isupper():
+                msg = f"ERR {msg}"
+            return f"-{msg}\r\n".encode()
         if isinstance(data, (list,tuple)):
             header = f"*{len(data)}\r\n".encode()
             payload = b"".join(RESPEncoder.encode(item) for item in data)

@@ -86,7 +86,16 @@ def test_encode_bool():
 
 
 def test_encode_error():
-    assert RESPEncoder.encode(Exception("ERR x")) == b"-ERR ERR x\r\n"
+    assert RESPEncoder.encode(Exception("ERR x")) == b"-ERR x\r\n"
+
+
+def test_encode_error_adds_err_prefix_when_missing():
+    assert RESPEncoder.encode(Exception("something broke")) == b"-ERR something broke\r\n"
+
+
+def test_encode_wrongtype_keeps_its_own_code():
+    msg = "WRONGTYPE Operation against a key holding the wrong kind of value"
+    assert RESPEncoder.encode(Exception(msg)) == f"-{msg}\r\n".encode()
 
 
 def test_pipelined_commands():
