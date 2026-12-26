@@ -97,3 +97,45 @@ def test_appends_across_reopen(tmp_path):
     second.close()
 
     assert commands == [["SET", "a", "1"], ["SET", "b", "2"]]
+    
+TORN = (
+    b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n"          # power cut mid-write
+)
+
+
+def test_torn_tail_truncated_so_later_writes_survive(tmp_path):
+    path = tmp_path / "appendonly.aof"
+    path.write_bytes(TORN)
+
+    # restart 1: recover, then accept a new acknowledged write
+    aof = AppendOnlyFile(path)
+    assert aof.load() == [["SET", "a", "1"]]
+    aof.write(["SET", "c", "3"])
+    aof.close()
+
+    # restart 2: the server must still start, and the new write must survive
+    aof = AppendOnlyFile(path)
+    assert aof.load() == [["SET", "a", "1"], ["SET", "c", "3"]]
+    aof.close()
+
+
+def test_garbage_tail_truncated(tmp_path):
+    path = tmp_path / "appendonly.aof"
+    path.write_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n!!garbage")
+
+    aof = AppendOnlyFile(path)
+    assert aof.load() == [["SET", "a", "1"]]
+    aof.close()
+    assert path.read_bytes() == b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+
+
+def test_clean_file_not_modified(tmp_path):
+    path = tmp_path / "appendonly.aof"
+    good = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+    path.write_bytes(good)
+
+    aof = AppendOnlyFile(path)
+    aof.load()
+    aof.close()
+    assert path.read_bytes() == good

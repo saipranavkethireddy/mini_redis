@@ -1,7 +1,8 @@
 import asyncio
 import fcntl
-import os
+import logging
 import sys
+import os
 from pathlib import Path
 
 from src.protocol.resp_encoder import RESPEncoder
@@ -12,75 +13,30 @@ class AppendOnlyFile:
     """
     Append Only File (AOF) persistence and recovery.
 
-    Every write command is stored using RESP encoding and replayed on startup
-    to reconstruct the store.
-
-    Durability: nothing is acknowledged to a client until it is on disk. To keep
-    that guarantee without paying one disk sync per command, the server uses
-    group commit: commands are appended with append(), and every client that
-    wrote during the same event-loop tick awaits commit(), which performs ONE
-    sync for all of them (the same idea Redis uses for appendfsync always).
+    Every command is stored using RESP encoding.
+    Commands can later be replayed to reconstruct the store.
     """
 
     def __init__(self, filepath="appendonly.aof"):
         self.filepath = Path(filepath)
 
-        # Open in binary append mode. Creates the file if it doesn't exist.
+        # Open in binary append mode.
+        # Creates the file if it doesn't exist.
         self.file = open(self.filepath, "ab")
-
-        # Future shared by every writer waiting on the next group commit.
         self._pending = None
 
-    # ------------------------------------------------------------------
-    # Disk sync
-    # ------------------------------------------------------------------
-
-    def _sync(self):
-        """Force written data onto the disk.
-
-        On macOS, os.fsync() only pushes data to the drive's own cache, so a
-        power cut can still lose it. F_FULLFSYNC waits for real storage, which
-        is what Redis itself uses on macOS.
-        """
-        if sys.platform == "darwin":
-            fcntl.fcntl(self.file.fileno(), fcntl.F_FULLFSYNC)
-        else:
-            os.fsync(self.file.fileno())
-
-    # ------------------------------------------------------------------
-    # Writing
-    # ------------------------------------------------------------------
-
-    def write(self, command: list):
-        """Append a command and sync it immediately (one sync per command).
-
-        Used by tests and simple callers. The server uses append() + commit().
-        """
-        if not command:
-            return
-        self.file.write(RESPEncoder.encode(command))
-        self.file.flush()
-        self._sync()
-
     def append(self, command: list):
-        """Buffer a command in the AOF without syncing it yet."""
+        """Buffer a command in the log file without syncing to disk yet."""
         if command:
             self.file.write(RESPEncoder.encode(command))
 
     def commit(self) -> "asyncio.Future":
-        """Group commit.
-
-        Returns a future that completes once everything appended so far is on
-        disk. All callers in the same event-loop tick share one future, so 50
-        clients writing at once cost one sync instead of 50. Callers must await
-        it before replying, so no write is acknowledged before it is durable.
-        """
+        """Group commit: every caller in the current event-loop tick shares ONE disk sync.
+        Await the returned future before replying, so no write is acknowledged before it is durable."""
         if self._pending is None:
             loop = asyncio.get_running_loop()
             self._pending = loop.create_future()
-            # call_soon runs on the next loop iteration, after the other
-            # clients' handlers that are already ready have appended theirs.
-            loop.call_soon(self._flush_pending)
+            loop.call_soon(self._flush_pending)   # runs after the other clients' ready handlers
         return self._pending
 
     def _flush_pending(self):
@@ -88,17 +44,56 @@ class AppendOnlyFile:
         try:
             self.file.flush()
             self._sync()
-        except Exception as e:  # report the failure to every waiting client
-            fut.set_exception(e)
-        else:
             fut.set_result(None)
+        except Exception as e:
+            fut.set_exception(e)
 
-    # ------------------------------------------------------------------
-    # Recovery
-    # ------------------------------------------------------------------
+    def write(self, command: list):
+        """
+        Append a command to the AOF.
+
+        Example:
+            ["SET", "foo", "bar"]
+
+        is stored as RESP:
+            *3\\r\\n
+            $3\\r\\nSET\\r\\n
+            $3\\r\\nfoo\\r\\n
+            $3\\r\\nbar\\r\\n
+        """
+
+        if not command:
+            return
+
+        encoded = RESPEncoder.encode(command)
+
+        self.file.write(encoded)
+        self.file.flush()
+
+        self._sync()
+
+    def _sync(self):
+        """Force data onto the disk. On macOS, os.fsync() only reaches the drive's cache;
+        F_FULLFSYNC waits for real storage, which is what Redis uses on macOS."""
+        if sys.platform == "darwin":
+            fcntl.fcntl(self.file.fileno(), fcntl.F_FULLFSYNC)
+        else:
+            os.fsync(self.file.fileno())
 
     def load(self):
-        """Read and decode all commands from the AOF."""
+        """
+        Read and decode all complete commands from the AOF.
+
+        A crash mid-write can leave a torn (incomplete or corrupt) tail. That
+        command was never acknowledged, because replies wait for the sync, so
+        dropping it is correct. The tail is also truncated from the file:
+        otherwise new commands would be appended after the garbage and the
+        next restart could not parse past it.
+
+        Returns:
+            List of commands.
+        """
+
         if not self.filepath.exists():
             return []
 
@@ -112,26 +107,46 @@ class AppendOnlyFile:
         parser.feed(data)
 
         commands = []
+        good_end = 0  # byte offset just after the last complete command
 
         while parser._buffer:
-            command, success = parser.parse()
+            try:
+                command, success = parser.parse()
+            except ValueError:
+                break  # corrupt bytes, not just an incomplete command
 
             if not success:
-                # Ignore an incomplete final command (e.g. crash mid-write).
-                break
+                break  # incomplete final command
+
+            good_end = len(data) - len(parser._buffer)
 
             if command is None:
                 continue
 
             if not isinstance(command, list):
-                raise ValueError("Invalid AOF entry: expected RESP array")
+                raise ValueError(
+                    "Invalid AOF entry: expected RESP array"
+                )
 
             commands.append(command)
 
+        if good_end < len(data):
+            self._truncate(good_end, len(data) - good_end)
+
         return commands
 
+    def _truncate(self, offset: int, dropped: int):
+        """Cut a torn tail off the file and make the truncation durable."""
+        logging.warning(
+            "AOF: dropping %d bytes of torn/corrupt tail at offset %d", dropped, offset
+        )
+        self.file.flush()
+        os.truncate(self.filepath, offset)
+        self._sync()
+
     def close(self):
-        """Flush, sync and close the AOF file."""
+        """Flush and close the AOF file."""
+
         if self.file and not self.file.closed:
             self.file.flush()
             self._sync()
